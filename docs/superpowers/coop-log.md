@@ -508,3 +508,11 @@ Plan: docs/superpowers/plans/2026-10-28-ruffle-together.md · Spec: docs/superpo
   ad6fe22d, API demo 3fa99a8d twice (all as 1.0.8); API demo through the public relay room 4MHVV in sync (p95 212 ms,
   1.0.8 run 103 ms, network not separated); Madness keys_lab PASS twice; Electricman two windows no dead lines, no
   desync. Not done: a release, other games' labs, the Madness 85-minute crash run.
+- Release 1.0.9 (1abe0cd, tag v1.0.9, user: "Yes, release 1.0.9"): the upstream merge above. Desktop tests 181/181 after
+  the bump. Release exe (target/release/ruffle_desktop.exe, names 1abe0cd): BIC fa623659, GM2 8e30f66c, TW ad6fe22d,
+  API demo 3fa99a8d (all as 1.0.8). Downloaded exe, BIC 1500 frames through the relay room GHAR2 in sync (p95 117 ms).
+  Zip sha256 4bc0f61827380dbb80e1d1b41b1711b06b9b9bb98d91442dd08fc99b419a49bd (re-downloaded, same), exe
+  7a558bcce00dece48bf9aced6fe055d759d6adcc62d2cff1c85c311eeddc03fe. mods-info 673cc03: latest and min 1.0.9, rc-1.0.9.
+  Twelve records still ask for 1.0.8 (electricman2hs, flashchess, madnessprojectnexus, portalflash, raze, run, run2,
+  strikeforceheroes, theskullkid, ultimateflashsonic, worldshardestgame, worldshardestgame2); left to their sessions.
+  Window labs ran on the merge before the bump only. Building needs Rust 1.100.1.
