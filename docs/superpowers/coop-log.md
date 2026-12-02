@@ -496,3 +496,15 @@ Plan: docs/superpowers/plans/2026-10-28-ruffle-together.md · Spec: docs/superpo
   keys stop from Q on) and 3 passes; 1.0.7 the same run: 1 fail (friend from A on) and 3 passes. desktop/src/coop only
   changed the version, so this isn't new; lost focus is the likely cause, not proven. The Madness crash run itself was on
   the fix before the bump, not on this exe (85 minutes). Records for 3 games still ask for 1.0.7; left for their sessions.
+- Merge upstream Ruffle 7c5551f (340 commits after 07d3e43, Ruffle 0.8.0 and later; user: "Yes, merge it"), commit
+  f207c5d, not pushed. Conflicts in desktop/src/gui/controller.rs and desktop/src/player.rs kept both sides; Cargo.lock
+  regenerated. Upstream removed `crate::prelude` (coop_mice, coop_view now import what they use) and split
+  `avm2_optimizer` into `avm2_early_binding` and `avm2_dse` (both now in the handshake). Test option `num_frames` is now
+  `num_ticks`. Needs Rust 1.100.1 (`std::mem::DropGuard` in swf/src/read.rs): installed beside 1.99.1 and pinned to this
+  worktree with `rustup override`; the PC's default stays 1.99.1. With this cargo the release exe is
+  `target/release/ruffle_desktop.exe`; `target/release/deps/ruffle_desktop.exe` is no longer updated (a stale 1.0.8 copy
+  was there, so check `--version` names HEAD). Tests: desktop 181, render 54, core 144, regression 4384 pass twice (one
+  earlier run had 2 AVM2 failures that pass alone and in both reruns). On the merged exe: BIC fa623659, GM2 8e30f66c, TW
+  ad6fe22d, API demo 3fa99a8d twice (all as 1.0.8); API demo through the public relay room 4MHVV in sync (p95 212 ms,
+  1.0.8 run 103 ms, network not separated); Madness keys_lab PASS twice; Electricman two windows no dead lines, no
+  desync. Not done: a release, other games' labs, the Madness 85-minute crash run.
