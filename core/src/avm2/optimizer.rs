@@ -1,5 +1,6 @@
 mod blocks;
 mod dce;
+mod dse;
 mod nop_remover;
 mod peephole;
 mod type_aware;
@@ -44,6 +45,17 @@ pub fn optimize<'gc>(
         sets_local_0,
     )?;
 
+    peephole::push_scope_removal_peephole(code_slice);
+    peephole::postprocess_peephole(code_slice, &jump_targets);
+
+    dse::eliminate_dead_stores(
+        activation,
+        method,
+        code_slice,
+        method_exceptions,
+        &jump_targets,
+    );
+
     peephole::postprocess_peephole(code_slice, &jump_targets);
 
     dce::eliminate_dead_code(code_slice, &jump_targets);
@@ -53,7 +65,7 @@ pub fn optimize<'gc>(
     Ok(())
 }
 
-fn determine_sets_local_0<'gc>(ops: &[Cell<Op<'gc>>]) -> bool {
+fn determine_sets_local_0(ops: &[Cell<Op>]) -> bool {
     for op in ops {
         match op.get() {
             Op::SetLocal { index }

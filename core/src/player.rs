@@ -4,10 +4,11 @@ use crate::avm1::Attribute;
 use crate::avm1::Avm1;
 use crate::avm1::Object;
 use crate::avm1::Value;
-use crate::avm1::VariableDumper;
 use crate::avm1::{Activation, ActivationIdentifier};
 use crate::avm2::object::EventObject as Avm2EventObject;
-use crate::avm2::{Activation as Avm2Activation, Avm2, CallStack, SharedObjectObject};
+use crate::avm2::{
+    Activation as Avm2Activation, Avm2, CallStack, OptimizerSettings, SharedObjectObject,
+};
 use crate::backend::navigator::ErrorResponse;
 use crate::backend::navigator::FetchReason;
 use crate::backend::navigator::OwnedFuture;
@@ -23,15 +24,16 @@ use crate::backend::{
 };
 use crate::compatibility_rules::CompatibilityRules;
 use crate::compatibility_rules::UrlRewriteStage;
-use crate::config::Letterbox;
+use crate::config::{Letterbox, NetworkingAccessMode};
 use crate::context::{ActionQueue, ActionType, RenderContext, UpdateContext};
 use crate::context_menu::{
     BuiltInItemFlags, ContextMenuCallback, ContextMenuItem, ContextMenuState,
 };
 use crate::display_object::Avm2MousePick;
 use crate::display_object::{
-    EditText, GotoInfo, InteractiveObject, Stage, StageAlign, StageDisplayState, StageScaleMode,
-    StopOrPlay, TInteractiveObject, WindowMode,
+    DisplayObject, EditText, GotoInfo, InteractiveObject, Stage, StageAlign, StageDisplayState,
+    StageScaleMode, StopOrPlay, TDisplayObject, TDisplayObjectContainer, TInteractiveObject,
+    WindowMode,
 };
 use crate::events::GamepadButton;
 use crate::events::PlayerNotification;
@@ -49,7 +51,6 @@ use crate::loader::{LoadBehavior, LoadManager};
 use crate::local_connection::LocalConnections;
 use crate::net_connection::NetConnections;
 use crate::orphan_manager::OrphanManager;
-use crate::prelude::*;
 use crate::socket::Sockets;
 use crate::streams::StreamManager;
 use crate::string::{AvmString, AvmStringInterner, StringContext};
@@ -67,6 +68,7 @@ use ruffle_common::duration::FloatDuration;
 use ruffle_macros::istr;
 use ruffle_render::backend::{RenderBackend, ViewportDimensions, null::NullRenderer};
 use ruffle_render::commands::CommandList;
+use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::TransformStack;
 use ruffle_video::backend::VideoBackend;
@@ -79,6 +81,7 @@ use std::rc::{Rc, Weak as RcWeak};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+use swf::{Color, Point, Rectangle, Twips};
 use tracing::instrument;
 use web_time::Instant;
 
@@ -337,6 +340,8 @@ pub struct Player {
     /// Whether we're emulating the release or the debug build.
     player_mode: PlayerMode,
 
+    tick_mode: TickMode,
+
     run_state: RunState,
     needs_render: bool,
 
@@ -429,6 +434,9 @@ pub struct Player {
     /// The root SWF URL provided to ActionScript. If None,
     /// the actual loaded url will be used
     spoofed_url: Option<String>,
+
+    /// The value of "allowNetworking" param
+    allow_networking: NetworkingAccessMode,
 
     /// Any compatibility rules to apply for this movie.
     compatibility_rules: CompatibilityRules,
@@ -572,10 +580,22 @@ impl Player {
         self.frame_accumulator += dt;
         let frame_duration = self.frame_duration();
 
+        // Display refresh timestamps jitter by fractions of a millisecond, which would leave the
+        // remainder at the frame boundary and alternate zero and two frames per refresh. Run a frame
+        // due within half a tick (at most half a frame) now, so frames advance steadily.
+        let early_frame_tolerance = match self.tick_mode {
+            TickMode::Scheduling => FloatDuration::ZERO,
+            TickMode::ConstantRate => {
+                FloatDuration::from_millis((dt.min(frame_duration).as_millis() / 2.0).max(0.0))
+            }
+        };
+
         let max_frames_per_tick = self.max_frames_per_tick();
         let mut frame = 0;
 
-        while frame < max_frames_per_tick && self.frame_accumulator >= frame_duration {
+        while frame < max_frames_per_tick
+            && self.frame_accumulator + early_frame_tolerance >= frame_duration
+        {
             let timer = Instant::now();
             self.run_frame();
             let elapsed = timer.elapsed().as_millis() as f64;
@@ -625,6 +645,7 @@ impl Player {
 
         self.update_sockets();
         self.update_net_connections();
+        self.update_workers();
         self.update_timers(dt);
         self.update(|context| {
             StreamManager::tick(context, dt);
@@ -638,6 +659,7 @@ impl Player {
 
     /// Returns the approximate duration of time until the next frame is due to run.
     /// This is only an approximation to be used for sleep durations.
+    /// Its main use is scheduling the next tick when the tick mode is `TickMode::Scheduling`.
     pub fn time_til_next_frame(&self) -> Duration {
         let frame_duration = self.frame_duration();
         let mut time_til_next = if self.frame_accumulator.as_millis() <= 0.0 {
@@ -1440,23 +1462,19 @@ impl Player {
     /// concerns that need to resolve with specific priority.
     ///
     /// 0. Transform gamepad button events into key events.
-    /// 1. (In `avm_debug` builds)
-    ///    If Ctrl-Alt-V is pressed, dump all AVM1 variables in the player.
-    ///    If Ctrl-Alt-D is pressed, toggle debug output for AVM1 and AVM2.
-    ///    If Ctrl-Alt-F is pressed, dump the display object tree.
-    /// 2. If the incoming event is text input or key input that could be
+    /// 1. If the incoming event is text input or key input that could be
     ///    related to text input (e.g. pressing a letter key), we dispatch a
     ///    key press event onto the stage.
-    /// 3. If the event from step 3 was not handled, we check if an `EditText`
+    /// 2. If the event from step 3 was not handled, we check if an `EditText`
     ///    object is in focus and dispatch a text-control event to said object.
-    /// 4. If the incoming event is text input, and neither step 3 nor step 4
+    /// 3. If the incoming event is text input, and neither step 3 nor step 4
     ///    resulted in an event being handled, we dispatch a text input event
     ///    to the currently focused `EditText` (if present).
-    /// 5. Regardless of all prior event handling, we dispatch the event
+    /// 4. Regardless of all prior event handling, we dispatch the event
     ///    through the stage normally.
-    /// 6. Then, we dispatch the event through AVM1 global listener objects.
-    /// 7. The AVM1 action queue is drained.
-    /// 8. Mouse state is updated. This triggers button rollovers, which are a
+    /// 5. Then, we dispatch the event through AVM1 global listener objects.
+    /// 6. The AVM1 action queue is drained.
+    /// 7. Mouse state is updated. This triggers button rollovers, which are a
     ///    second wave of event processing.
     fn handle_input_event(&mut self, event: PlayerEvent) -> bool {
         let mut player_event_handled = false;
@@ -1469,79 +1487,6 @@ impl Player {
             .input
             .get_mouse_down_buttons()
             .symmetric_difference(prev_mouse_buttons);
-
-        if cfg!(feature = "avm_debug") {
-            match event {
-                InputEvent::KeyDown {
-                    key_code: KeyCode::V,
-                    ..
-                } if self.input.is_key_down(KeyCode::CONTROL)
-                    && self.input.is_key_down(KeyCode::ALT) =>
-                {
-                    self.mutate_with_update_context(|context| {
-                        let mut dumper = VariableDumper::new("  ");
-
-                        let mut activation = Activation::from_stub(
-                            context,
-                            ActivationIdentifier::root("[Variable Dumper]"),
-                        );
-
-                        dumper.print_variables(
-                            "Global Variables:",
-                            "_global",
-                            activation.global_object(),
-                            &mut activation,
-                        );
-
-                        for display_object in activation.context.stage.iter_render_list() {
-                            let level = display_object.depth();
-                            if let Some(object) = display_object.object1() {
-                                dumper.print_variables(
-                                    &format!("Level #{level}:"),
-                                    &format!("_level{level}"),
-                                    object,
-                                    &mut activation,
-                                );
-                            }
-                        }
-                        tracing::info!("Variable dump:\n{}", dumper.output());
-                    });
-                }
-                InputEvent::KeyDown {
-                    key_code: KeyCode::D,
-                    ..
-                } if self.input.is_key_down(KeyCode::CONTROL)
-                    && self.input.is_key_down(KeyCode::ALT) =>
-                {
-                    self.mutate_with_update_context(|context| {
-                        if context.avm1.show_debug_output() {
-                            tracing::info!(
-                                "AVM Debugging turned off! Press CTRL+ALT+D to turn on again."
-                            );
-                            context.avm1.set_show_debug_output(false);
-                            context.avm2.set_show_debug_output(false);
-                        } else {
-                            tracing::info!(
-                                "AVM Debugging turned on! Press CTRL+ALT+D to turn off."
-                            );
-                            context.avm1.set_show_debug_output(true);
-                            context.avm2.set_show_debug_output(true);
-                        }
-                    });
-                }
-                InputEvent::KeyDown {
-                    key_code: KeyCode::F,
-                    ..
-                } if self.input.is_key_down(KeyCode::CONTROL)
-                    && self.input.is_key_down(KeyCode::ALT) =>
-                {
-                    self.mutate_with_update_context(|context| {
-                        context.stage.display_render_tree(0);
-                    });
-                }
-                _ => {}
-            }
-        }
 
         self.mutate_with_update_context(|context| {
             let button_event = ButtonKeyCode::from_input_event(&event)
@@ -2411,8 +2356,14 @@ impl Player {
             {
                 let was_root_movie_loaded = root.loaded_bytes() as i32 == root.total_bytes();
                 did_finish = root.preload(context, limit);
+                let is_root_movie_loaded = root.loaded_bytes() as i32 == root.total_bytes();
 
-                if let Some(loader_info) = root.loader_info().filter(|_| !was_root_movie_loaded) {
+                // The final `progress` event is fired at the end of the frame, together with
+                // `init` and `complete` (see `LoaderInfoObject::fire_init_and_complete_events`).
+                if let Some(loader_info) = root
+                    .loader_info()
+                    .filter(|_| !was_root_movie_loaded && !is_root_movie_loaded)
+                {
                     let mut activation = Avm2Activation::from_nothing(context);
 
                     let progress_evt = Avm2EventObject::progress_event(
@@ -2474,8 +2425,21 @@ impl Player {
         self.needs_render = true;
     }
 
-    #[instrument(level = "debug", skip_all)]
     pub fn render(&mut self) {
+        self.render_impl::<true>();
+    }
+
+    /// Does everything `render` does, except drawing the frame itself.
+    ///
+    /// `Event.RENDER` is dispatched, the display list is updated (e.g. pending
+    /// `scrollRect` changes are applied) and bitmap caches are drawn, but the
+    /// frame isn't. This is for frames that nobody looks at, like in tests.
+    pub fn render_no_draw(&mut self) {
+        self.render_impl::<false>();
+    }
+
+    #[instrument(name = "render", level = "debug", skip_all)]
+    fn render_impl<const DRAW_FRAME: bool>(&mut self) {
         let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
 
         if invalidated {
@@ -2527,8 +2491,16 @@ impl Player {
             (cache_draws, commands)
         });
 
-        self.renderer
-            .submit_frame(background_color, commands, cache_draws);
+        if DRAW_FRAME {
+            self.renderer
+                .submit_frame(background_color, commands, cache_draws);
+        } else if !cache_draws.is_empty() {
+            // Even an empty frame gets cleared and copied to the target, which
+            // is expensive on software renderers, so only submit it when the
+            // bitmap caches need updating.
+            self.renderer
+                .submit_frame(background_color, CommandList::new(), cache_draws);
+        }
 
         self.needs_render = false;
     }
@@ -2709,6 +2681,7 @@ impl Player {
             let mut update_context = UpdateContext {
                 player_version: this.player_version,
                 player_mode: this.player_mode,
+                allow_networking: this.allow_networking,
                 root_swf,
                 library,
                 rng: &mut this.rng,
@@ -2885,6 +2858,13 @@ impl Player {
         })
     }
 
+    /// Apply worker state changes and dispatch their `workerState` events.
+    pub fn update_workers(&mut self) {
+        self.update(|context| {
+            Avm2::update_pending_workers(context);
+        });
+    }
+
     /// Update connected NetConnections.
     pub fn update_net_connections(&mut self) {
         self.mutate_with_update_context(|context| {
@@ -3049,11 +3029,13 @@ pub struct PlayerBuilder {
     viewport_scale_factor: f64,
     load_behavior: LoadBehavior,
     spoofed_url: Option<String>,
+    allow_networking: NetworkingAccessMode,
     compatibility_rules: CompatibilityRules,
     gamepad_button_mapping: HashMap<GamepadButton, KeyCode>,
     player_version: Option<u8>,
     player_runtime: PlayerRuntime,
     player_mode: PlayerMode,
+    tick_mode: TickMode,
     quality: StageQuality,
     page_url: Option<String>,
     frame_rate: Option<f64>,
@@ -3061,7 +3043,8 @@ pub struct PlayerBuilder {
     fs_command_provider: Box<dyn FsCommandProvider>,
     #[cfg(feature = "known_stubs")]
     stub_report_output: Option<std::path::PathBuf>,
-    avm2_optimizer_enabled: bool,
+    avm2_early_binding_enabled: bool,
+    avm2_dse_enabled: bool,
     #[cfg(feature = "default_font")]
     default_font: bool,
 }
@@ -3106,11 +3089,13 @@ impl PlayerBuilder {
             viewport_scale_factor: 1.0,
             load_behavior: LoadBehavior::Streaming,
             spoofed_url: None,
+            allow_networking: NetworkingAccessMode::All,
             compatibility_rules: CompatibilityRules::default(),
             gamepad_button_mapping: HashMap::new(),
             player_version: None,
             player_runtime: PlayerRuntime::default(),
             player_mode: PlayerMode::default(),
+            tick_mode: TickMode::Scheduling,
             quality: StageQuality::High,
             page_url: None,
             frame_rate: None,
@@ -3118,7 +3103,8 @@ impl PlayerBuilder {
             fs_command_provider: Box::new(NullFsCommandProvider),
             #[cfg(feature = "known_stubs")]
             stub_report_output: None,
-            avm2_optimizer_enabled: true,
+            avm2_early_binding_enabled: true,
+            avm2_dse_enabled: true,
             #[cfg(feature = "default_font")]
             default_font: true,
         }
@@ -3283,6 +3269,11 @@ impl PlayerBuilder {
         self
     }
 
+    pub fn with_allow_networking(mut self, allow_networking: NetworkingAccessMode) -> Self {
+        self.allow_networking = allow_networking;
+        self
+    }
+
     /// Sets the compatibility rules to use with this movie.
     pub fn with_compatibility_rules(mut self, compatibility_rules: CompatibilityRules) -> Self {
         self.compatibility_rules = compatibility_rules;
@@ -3304,6 +3295,12 @@ impl PlayerBuilder {
     /// Configures the player mode (default is `PlayerMode::Release`)
     pub fn with_player_mode(mut self, mode: PlayerMode) -> Self {
         self.player_mode = mode;
+        self
+    }
+
+    /// Configures how the frontend ticks the player (default is `TickMode::Scheduling`)
+    pub fn with_tick_mode(mut self, mode: TickMode) -> Self {
+        self.tick_mode = mode;
         self
     }
 
@@ -3344,8 +3341,13 @@ impl PlayerBuilder {
         self
     }
 
-    pub fn with_avm2_optimizer_enabled(mut self, value: bool) -> Self {
-        self.avm2_optimizer_enabled = value;
+    pub fn with_avm2_early_binding_enabled(mut self, value: bool) -> Self {
+        self.avm2_early_binding_enabled = value;
+        self
+    }
+
+    pub fn with_avm2_dse_enabled(mut self, value: bool) -> Self {
+        self.avm2_dse_enabled = value;
         self
     }
 
@@ -3511,6 +3513,7 @@ impl PlayerBuilder {
                 player_version,
                 player_runtime: self.player_runtime,
                 player_mode: self.player_mode,
+                tick_mode: self.tick_mode,
                 run_state: if self.autoplay {
                     RunState::Playing
                 } else {
@@ -3520,6 +3523,7 @@ impl PlayerBuilder {
                 self_reference: self_ref.clone(),
                 load_behavior: self.load_behavior,
                 spoofed_url: self.spoofed_url.clone(),
+                allow_networking: self.allow_networking,
                 compatibility_rules: self.compatibility_rules.clone(),
                 stub_tracker: StubCollection::new(),
                 notification_sender: self.notification_sender,
@@ -3577,15 +3581,19 @@ impl PlayerBuilder {
         }
 
         player_lock.mutate_with_update_context(|context| {
-            if !self.avm2_optimizer_enabled {
+            if !self.avm2_early_binding_enabled {
                 tracing::warn!(
-                    "AVM2 optimizer disabled, some bytecode verification will be missing"
+                    "AVM2 early binding optimizations disabled, some bytecode may behave incorrectly"
                 );
             }
 
             context
                 .avm2
-                .set_optimizer_enabled(self.avm2_optimizer_enabled);
+                .set_optimizer_settings(OptimizerSettings {
+                    early_binding_enabled: self.avm2_early_binding_enabled,
+                    dse_enabled: self.avm2_dse_enabled,
+                });
+
             Avm1::load_player_globals(context);
             Avm2::load_player_globals(context);
 
@@ -3720,4 +3728,47 @@ pub enum PlayerMode {
 
     /// Represents the debug version of Flash Player, i.e. flashplayerdebugger.
     Debug,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TickMode {
+    /// The frontend ticks when `Player::time_til_next_frame` says to.
+    Scheduling,
+
+    /// The frontend ticks at a constant rate, e.g. on every display refresh.
+    ConstantRate,
+}
+
+#[cfg(test)]
+mod frame_pacing_tests {
+    use super::*;
+
+    /// Frames run on each display refresh, with timestamps rounded to 0.1ms as browsers report them.
+    fn frames_per_refresh(refresh_hz: f64) -> Vec<usize> {
+        let player = PlayerBuilder::new()
+            .with_movie(SwfMovieData::empty(10, None))
+            .with_frame_rate(Some(60.0))
+            .with_tick_mode(TickMode::ConstantRate)
+            .with_autoplay(true)
+            .build();
+        let mut player = player.lock().unwrap();
+        let stamp = |k: u32| (f64::from(k) * 10_000.0 / refresh_hz).round() / 10.0;
+        (1..=240)
+            .map(|k| {
+                player.recent_run_frame_timings.clear();
+                player.tick(FloatDuration::from_millis(stamp(k) - stamp(k - 1)));
+                player.recent_run_frame_timings.len()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn jittered_refreshes_run_steady_frames() {
+        assert_eq!(frames_per_refresh(60.0), vec![1; 240]);
+        assert!(
+            frames_per_refresh(120.0)
+                .chunks(2)
+                .all(|pair| pair == [0, 1])
+        );
+    }
 }

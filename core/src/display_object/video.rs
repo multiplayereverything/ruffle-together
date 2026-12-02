@@ -1,13 +1,14 @@
 //! Video player display object
 
 use crate::avm1::{
-    Activation as Avm1Activation, ActivationIdentifier, NativeObject as Avm1NativeObject,
-    Object as Avm1Object,
+    self, Activation as Avm1Activation, ActivationIdentifier, NativeObject as Avm1NativeObject,
+    Object as Avm1Object, Value as Avm1Value,
 };
 use crate::avm2::StageObject as Avm2StageObject;
 use crate::context::{RenderContext, UpdateContext};
-use crate::display_object::{Avm1TextFieldBinding, BoundsMode, DisplayObjectBase, RenderOptions};
-use crate::prelude::*;
+use crate::display_object::{
+    Avm1TextFieldBinding, BoundsMode, DisplayObjectBase, RenderOptions, TDisplayObject,
+};
 use crate::streams::NetStream;
 use crate::tag_utils::{SwfMovie, SwfSlice};
 use crate::vminterface::{AvmObject, Instantiator};
@@ -19,13 +20,14 @@ use ruffle_common::utils::HasPrefixField;
 use ruffle_macros::istr;
 use ruffle_render::bitmap::{BitmapInfo, PixelSnapping};
 use ruffle_render::commands::CommandHandler;
+use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_video::VideoStreamHandle;
 use ruffle_video::error::Error;
 use ruffle_video::frame::EncodedFrame;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet};
-use swf::{DefineVideoStream, VideoCodec, VideoFrame};
+use swf::{CharacterId, DefineVideoStream, Rectangle, Twips, VideoCodec, VideoFrame};
 
 /// A Video display object is a high-level interface to a video player.
 ///
@@ -198,6 +200,22 @@ impl<'gc> Video<'gc> {
 
     pub fn set_size(self, width: i32, height: i32) {
         self.0.size.set((width, height));
+    }
+
+    /// The size of the most recently decoded frame, or `(0, 0)` if no frame
+    /// has been decoded yet.
+    pub fn decoded_size(self) -> (u32, u32) {
+        let bitmap = match self.0.source.get() {
+            VideoSource::Swf(_) => self
+                .0
+                .decoded_frame
+                .borrow()
+                .as_ref()
+                .map(|(_, b)| b.clone()),
+            VideoSource::NetStream { stream } => stream.last_decoded_bitmap(),
+            VideoSource::Unconnected => None,
+        };
+        bitmap.map_or((0, 0), |b| (b.width, b.height))
     }
 
     /// Convert this Video into a NetStream sourced video.
@@ -435,6 +453,9 @@ impl<'gc> TDisplayObject<'gc> for Video<'gc> {
             let mut activation = Avm1Activation::from_nothing(context, id, self.into());
             let constr = activation.resolve_class([istr!("Video")]);
             let proto = constr.and_then(|c| c.prototype(&activation));
+            if let Some(Avm1Value::Object(proto)) = proto {
+                avm1::globals::video::define_lazy_proto_properties(&mut activation, proto);
+            }
             let native = Avm1NativeObject::Video(self);
             let object = Avm1Object::new_with_native(activation.strings(), proto, native);
 

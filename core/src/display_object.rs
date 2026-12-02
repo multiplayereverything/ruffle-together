@@ -8,7 +8,6 @@ use crate::avm2::{
 };
 use crate::context::{RenderContext, UpdateContext};
 use crate::drawing::Drawing;
-use crate::prelude::*;
 use crate::string::{AvmString, WString};
 use crate::tag_utils::SwfMovie;
 use crate::types::{Degrees, Percent};
@@ -18,6 +17,7 @@ use gc_arena::barrier::{Write, unlock};
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_macros::{enum_trait_object, istr};
+use ruffle_render::matrix::Matrix;
 use ruffle_render::perspective_projection::PerspectiveProjection;
 use ruffle_render::pixel_bender::PixelBenderShaderHandle;
 use ruffle_render::transform::{Transform, TransformStack};
@@ -25,7 +25,7 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::num::NonZero;
-use swf::{ColorTransform, Fixed8};
+use swf::{CharacterId, Color, ColorTransform, Fixed8, Point, Rectangle, Twips};
 
 mod avm1_button;
 mod avm2_button;
@@ -2577,44 +2577,6 @@ pub trait TDisplayObject<'gc>:
         render_base(self.into(), context, options)
     }
 
-    #[cfg(not(feature = "avm_debug"))]
-    #[no_dynamic]
-    fn display_render_tree(self, _depth: usize) {}
-
-    #[cfg(feature = "avm_debug")]
-    #[no_dynamic]
-    fn display_render_tree(self, depth: usize) {
-        let mut self_str = &*format!("{self:?}");
-        if let Some(end_char) = self_str.find(|c: char| !c.is_ascii_alphanumeric()) {
-            self_str = &self_str[..end_char];
-        }
-
-        let bounds = self.world_bounds(BoundsMode::Engine);
-
-        let mut classname = "".to_string();
-        if let Some(o) = self.object2() {
-            classname = format!("{:?}", o.base().class_name());
-        }
-
-        println!(
-            "{} rel({},{}) abs({},{}) {} {} {} id={} depth={}",
-            " ".repeat(depth),
-            self.x(),
-            self.y(),
-            bounds.x_min.to_pixels(),
-            bounds.y_min.to_pixels(),
-            classname,
-            self.name().map(|s| s.to_string()).unwrap_or_default(),
-            self_str,
-            self.id(),
-            depth
-        );
-
-        if let Some(ctr) = self.as_container() {
-            ctr.recurse_render_tree(depth + 1);
-        }
-    }
-
     fn avm1_unload(self, context: &mut UpdateContext<'gc>) {
         // Unload children.
         if let Some(ctr) = self.as_container() {
@@ -3370,6 +3332,12 @@ impl Default for SoundTransform {
         }
     }
 }
+
+/// A depth for a Flash display object in AVM1.
+/// This is different than defined in `swf`; during execution, clips
+/// created from SWF tags have their depth biased to negative numbers,
+/// and clips can be dynamically switched by AS to depths in the range of 32-bits.
+pub type Depth = i32;
 
 /// A version of `DisplayObject` that holds weak pointers.
 /// Currently, this is only used by orphan handling, so we only

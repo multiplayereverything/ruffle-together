@@ -112,7 +112,7 @@ pub fn hud_matrix(camera: Matrix, parent: Matrix, own: Matrix) -> Option<Matrix>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prelude::Point;
+    use swf::Point;
 
     #[test]
     fn the_camera_centres_its_point_and_zooms_around_it() {

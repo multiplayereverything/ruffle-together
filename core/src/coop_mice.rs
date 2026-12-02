@@ -5,7 +5,8 @@
 
 use crate::backend::ui::MouseCursor;
 use crate::display_object::{InteractiveObject, TInteractiveObject};
-use crate::prelude::*;
+use crate::display_object::DisplayObject;
+use swf::{Point, Twips};
 use gc_arena::Collect;
 
 /// The most players a session has (the desktop's `MAX_PLAYERS`, which checks they match).

@@ -27,7 +27,7 @@ wasm-bindgen = { workspace = true, optional = true }
 enum-map = { workspace = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 clap = { workspace = true, optional = true }
-h263-rs-yuv = { git = "https://github.com/ruffle-rs/h263-rs", rev = "27ee833ca97aadd2a14cf0b3b4ec8b53f31ff6bd" }
+h263-rs-yuv = { git = "https://github.com/ruffle-rs/h263-rs", rev = "8215bc7a716f0aa7e0a9bbe97af76c97ac0bfb82" }
 num-traits = { workspace = true }
 num-derive = { workspace = true }
 byteorder = { workspace = true }
@@ -35,16 +35,13 @@ wgpu = { workspace = true, optional = true }
 indexmap = { workspace = true }
 naga-agal = { path = "naga-agal" }
 jpegxr = { workspace = true, optional = true }
+zune-jpeg = "0.5.15"
 guillotiere = "0.7.0"
 
 # This crate has a `compile_error!` on apple platforms
 [target.'cfg(not(target_vendor = "apple"))'.dependencies.renderdoc]
 version = "0.12.1"
 optional = true
-
-[dependencies.jpeg-decoder]
-version = "0.3.2"
-default-features = false # can't use rayon on web
 
 [dev-dependencies]
 approx = { workspace = true }

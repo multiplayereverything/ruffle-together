@@ -105,7 +105,8 @@ pub fn settings_line(launch: &crate::player::LaunchOptions) -> String {
         format!("frame_rate={:?}", p.frame_rate),
         format!("dummy_external_interface={:?}", p.dummy_external_interface),
         format!("spoof_url={:?}", p.spoof_url.as_ref().map(|u| u.as_str())),
-        format!("avm2_optimizer={:?}", launch.avm2_optimizer_enabled),
+        format!("avm2_early_binding={:?}", launch.avm2_early_binding_enabled),
+        format!("avm2_dse={:?}", launch.avm2_dse_enabled),
     ]
     .join("; ")
 }
